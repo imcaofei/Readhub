@@ -5,6 +5,7 @@ import com.intellij.openapi.components.PersistentStateComponent
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
+import com.intellij.util.Alarm
 import com.intellij.util.xmlb.annotations.MapAnnotation
 import com.madfish.ide.model.RHBaseItem
 import com.madfish.ide.model.RHCategory
@@ -20,12 +21,33 @@ class RHData : PersistentStateComponent<RHData.State> {
 
     companion object {
         private const val maxItemSize = 2000
+
+        /**
+         * 写盘去抖窗口：键盘连续切换选中（上下键 / j k）时，每次选中都会标记已读，
+         * 若每次都 saveSettings() 会在 EDT 上反复全量序列化所有持久化组件，导致 CPU 尖峰。
+         * 这里合并成一次延迟保存。
+         */
+        private const val SAVE_DEBOUNCE_MS = 1000
     }
+
+    /** 合并写盘用的定时器（EDT 上触发，符合 saveSettings 的线程要求） */
+    private val saveAlarm = Alarm(Alarm.ThreadToUse.SWING_THREAD)
 
     override fun getState() = myState
 
     override fun loadState(state: State) {
         myState = state
+    }
+
+    /**
+     * 标脏并做去抖落盘：取消上一次未执行的保存，延迟 [SAVE_DEBOUNCE_MS] 后保存一次。
+     * 键盘连续切换选中时会不断重置计时，只有停手之后才真正落盘，
+     * 把"每按一次键一次全量保存"降为"一次连续操作一次保存"。
+     * 即使 IDE 在这段时间内退出也不会丢数据——退出时平台会调用 getState() 保存当前 myState。
+     */
+    private fun scheduleSave() {
+        saveAlarm.cancelAllRequests()
+        saveAlarm.addRequest({ ApplicationManager.getApplication().saveSettings() }, SAVE_DEBOUNCE_MS)
     }
 
     fun getItems(category: RHCategory, query: String = ""): List<RHBaseItem> {
@@ -37,15 +59,27 @@ class RHData : PersistentStateComponent<RHData.State> {
         return RHCategory.VISIBLE_CATEGORIES.map { c -> RHReadStatistics(c, myState.readItems[c]?.size ?: 0) }
     }
 
-    @Synchronized
     fun setItemAsRead(item: RHBaseItem) {
-        myItems[item.category]?.find { it.id == item.id }?.finished = true
-        myState.items[item.category]?.find { it.id == item.id }?.finished = true
+        // 内存状态变更与判脏在锁内完成，落盘调度放到锁外，避免与后台 appendItems 抢锁
+        if (markItemAsRead(item)) {
+            scheduleSave()
+        }
+    }
+
+    /**
+     * 标记已读，返回本次是否真的产生了状态变化（已读条目重复选中时返回 false，不必再落盘）。
+     */
+    @Synchronized
+    private fun markItemAsRead(item: RHBaseItem): Boolean {
+        val inMemory = myItems[item.category]?.find { it.id == item.id }
+        val cached = myState.items[item.category]?.find { it.id == item.id }
+        // 注意：finished 默认 false，只有明确读到 false 才算"之前是未读"
+        val wasUnread = inMemory?.finished == false || cached?.finished == false
+        inMemory?.finished = true
+        cached?.finished = true
         // 已读 id 独立持久化，清空缓存（clearCategory）后仍保留，确保已读状态不丢失
-        myState.readItems.getOrPut(item.category) { mutableSetOf() }.add(item.id)
-        // 立即写盘：多窗口/多进程场景下，PersistentStateComponent 默认只在退出/空闲时保存，
-        // 后关闭的窗口会覆盖先前的统计。这里强制保存，保证任一窗口查看后统计即时落盘。
-        ApplicationManager.getApplication().saveSettings()
+        val newlyAdded = myState.readItems.getOrPut(item.category) { mutableSetOf() }.add(item.id)
+        return wasUnread || newlyAdded
     }
 
     @Synchronized
